@@ -7,7 +7,8 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import plugin, { Sync, SharedFolder, encodeKey, decodeKey, seal, unseal, safeParse, validateSnapshot, planApply, gunzip, mediaNamesIn, mediaNamesOf, mergeTableProps, mergeEmbeddedTables, nextBases, planConflicts, objectHash, keyFileWinner, pluralText, CHANGES_RECEIVED } from "./main.js";
+import { checkPairing, checkDriveRefresh } from "../shared/sync-pairing.check.mjs";
+import plugin, { pairingStorage, recoverPairing, reconnect, Sync, SharedFolder, encodeKey, decodeKey, seal, unseal, safeParse, validateSnapshot, planApply, gunzip, mediaNamesIn, mediaNamesOf, mergeTableProps, mergeEmbeddedTables, nextBases, planConflicts, objectHash, keyFileWinner, pluralText, CHANGES_RECEIVED } from "./main.js";
 // SYNC-MERGE-A (Hive #5): main.js carries a copy of plugins/shared/sync-merge.js.
 import { inlinedBlock, sourceBlock } from "../../scripts/sync-merge-inline.mjs";
 import { checkNotices } from "../shared/sync-notice.check.mjs";
@@ -25,6 +26,8 @@ await import("../shared/sync-merge.check.mjs");
 // altogether fails with "Cannot read properties of undefined (reading 'id')",
 // which says nothing about the cause — so assert it here instead.
 const declared = JSON.parse(readFileSync(new URL("./plugin.json", import.meta.url), "utf8"));
+await checkDriveRefresh(Sync, plugin);
+await checkPairing(pairingStorage, recoverPairing, reconnect, plugin);
 assert.ok(plugin.manifest, "the entry module must export a manifest, not just onload");
 for (const field of ["id", "name", "version", "apiVersion", "description", "author"]) {
   assert.equal(plugin.manifest[field], declared[field], `${field} must match plugin.json`);
@@ -67,6 +70,33 @@ assert.throws(() => decodeKey("TOO-SHORT"), /32 bytes/, "a truncated key must be
 
 // --- sealed round trip
 const key = crypto.getRandomValues(new Uint8Array(32));
+// One refused image cannot starve the rest. The next cycle retries it.
+{
+  const pictures = Array.from({ length: 5 }, () => crypto.randomUUID() + ".png");
+  const svg = crypto.randomUUID() + ".svg";
+  const objects = [...pictures, svg].map((name, i) => ({ title: "Gallery " + i, content: "media/" + name }));
+  const uploaded = [];
+  const sync = new Sync({ storage: new Map(), data: { sync: { media: {
+    missing: async () => [pictures[4]], read: async () => "AA==",
+  } } } });
+  let refuse = true;
+  sync.remote = {
+    mediaFolderId: async () => "media", list: async () => uploaded.map(name => ({ name })),
+    upload: async name => {
+      if (refuse && name === pictures[0] + ".bin") throw new Error("HTTP 500");
+      uploaded.push(name);
+    },
+  };
+  const notes = [];
+  assert.equal((await sync.syncMedia({ objects }, key, notes)).pushed, 3);
+  assert.match(notes.join(" "), /Gallery 0.*500/);
+  assert.match(notes.join(" "), /Gallery 4.*missing/);
+  assert.match(notes.join(" "), /Gallery 5.*SVG/);
+  refuse = false;
+  assert.equal((await sync.syncMedia({ objects }, key, [])).pushed, 1);
+  assert.equal(uploaded.length, 4);
+}
+
 const sealed = await seal(key, snapshot());
 assert.deepEqual(await unseal(key, sealed), snapshot(), "a snapshot must survive seal/unseal");
 assert.ok(!new TextDecoder().decode(sealed).includes("dev-1"), "the device id must not be readable in the ciphertext");
@@ -406,3 +436,15 @@ await checkSharedFolder(SharedFolder);
 }
 
 console.log("Notible Sync Simple self-check passed.");
+
+import { checkPlaces } from "../shared/sync-place.check.mjs";
+await checkPlaces(await import("./main.js"), true);
+
+import { checkUnread } from "../shared/sync-unread.check.mjs";
+await checkUnread(await import("./main.js"), true);
+
+import { checkLast } from "../shared/sync-last.check.mjs";
+await checkLast(await import("./main.js"), true);
+
+import { checkOwn } from "../shared/sync-own.check.mjs";
+await checkOwn(await import("./main.js"), true);
